@@ -2864,13 +2864,16 @@ function ganhoAtendente(r, nome){
 // comportamento de sempre (pela data de abertura, com o Total Real
 // inteiro do atendimento) — não dá pra fatiar por período o que nunca foi
 // detalhado em movimentações.
-// "2026-11" -> {de:"2026-11-01", ate:"2026-11-30"} (1º e último dia do mês,
+// "11/2026" -> {de:"2026-11-01", ate:"2026-11-30"} (1º e último dia do mês,
 // respeitando meses de 28/29/30/31 dias) — usado pelo Resumo/CSV, que
-// filtram por mês (string "AAAA-MM"), não por um período de/até solto
+// filtram por mês no formato "MM/AAAA" (mesmo formato de r.mes, montado no
+// backend como `${mesDaData}/${anoDaData}` — NUNCA "AAAA-MM"), não por um
+// período de/até solto
 function limitesDoMes(mes){
-  const [ano, mesNum] = String(mes||'').split('-').map(Number);
+  const [mesNum, ano] = String(mes||'').split('/').map(Number);
   if(!ano || !mesNum) return { de:'', ate:'' };
-  return { de: `${mes}-01`, ate: new Date(ano, mesNum, 0).toISOString().slice(0,10) };
+  const mesPad = String(mesNum).padStart(2,'0');
+  return { de: `${ano}-${mesPad}-01`, ate: new Date(ano, mesNum, 0).toISOString().slice(0,10) };
 }
 function atendimentosNoPeriodoPorMovimentacao(itensBase, de, ate){
   // de/ate em branco = sem limite daquele lado (alguns relatórios deixam o
