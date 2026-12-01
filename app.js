@@ -21,7 +21,7 @@ const CONFIG = {
 
 const SESSAO_KEY = 'sessao_v4';
 
-let contas = [], clientes = [], tipos = [], segmentos = [], modulos = [], submodulos = [], statusList = [], valores = [], atendimentos = [], vinculos = [], perfisAcesso = [], empresas = [], tomticketErros = [], categoriasFinanceiras = [], rmRelatoriosGerenciais = [], rmPainelLayouts = [], rmPaineis = [], setores = [], rmTiposMovimento = [], rmMovimentacoes = [];
+let contas = [], clientes = [], tipos = [], segmentos = [], modulos = [], submodulos = [], statusList = [], valores = [], atendimentos = [], vinculos = [], perfisAcesso = [], empresas = [], tomticketErros = [], categoriasFinanceiras = [], rmRelatoriosGerenciais = [], rmPainelLayouts = [], rmPaineis = [], setores = [], rmTiposMovimento = [], rmMovimentacoes = [], movimentacoesResumo = [];
 let configTomticket = null;
 
 /* ---------- Gerador SQL RM (dicionário de tabelas do TOTVS RM) ---------- */
@@ -848,6 +848,7 @@ async function carregarTudo(opcoes={}){
   contas = r.contas; clientes = r.clientes; tipos = r.tipos; segmentos = r.segmentos||[]; modulos = r.modulos||[]; submodulos = r.submodulos||[]; statusList = r.statusList||[]; valores = r.valores;
   if(r.atendimentos !== undefined){ atendimentos = r.atendimentos; atendimentosJanelaDesde = atendimentosDesde || null; }
   if(r.vinculos !== undefined) vinculos = r.vinculos;
+  if(r.movimentacoesResumo !== undefined) movimentacoesResumo = r.movimentacoesResumo;
   categoriasFinanceiras = r.categoriasFinanceiras||[];
   rmRelatoriosGerenciais = r.rmRelatoriosGerenciais||[];
   rmPainelLayouts = r.rmPainelLayouts||[];
@@ -2850,6 +2851,94 @@ function ganhoAtendente(r, nome){
   if(r.atendente2 === nome){ valor += Number(r.totalAnanda2)||0; horas += Number(r.horasAtendente2)||0; }
   return { valor, horas };
 }
+// Todos os relatórios financeiros (Resumo, Dashboard/BI, Relatório, Cubo)
+// selecionam/atribuem valor por PERÍODO a partir daqui, em vez de cada um
+// repetir seu próprio "atendimentos.filter(r=>r.data>=de...)" — pra um
+// atendimento com Movimentações com apontamento de horas (Data/Hora Inicial
+// e Final — ver "Movimentações" dentro do atendimento), a Qtd/Total Real/
+// Total Atendente do período vêm da SOMA das horas das movimentações cuja
+// Data Inicial caiu dentro do período pedido, não da data de abertura do
+// atendimento inteiro (um chamado aberto num mês com trabalho registrado
+// em outro não deve jogar o valor inteiro no mês de abertura). Atendimento
+// SEM nenhuma movimentação com apontamento de horas continua no
+// comportamento de sempre (pela data de abertura, com o Total Real
+// inteiro do atendimento) — não dá pra fatiar por período o que nunca foi
+// detalhado em movimentações.
+// "2026-11" -> {de:"2026-11-01", ate:"2026-11-30"} (1º e último dia do mês,
+// respeitando meses de 28/29/30/31 dias) — usado pelo Resumo/CSV, que
+// filtram por mês (string "AAAA-MM"), não por um período de/até solto
+function limitesDoMes(mes){
+  const [ano, mesNum] = String(mes||'').split('-').map(Number);
+  if(!ano || !mesNum) return { de:'', ate:'' };
+  return { de: `${mes}-01`, ate: new Date(ano, mesNum, 0).toISOString().slice(0,10) };
+}
+function atendimentosNoPeriodoPorMovimentacao(itensBase, de, ate){
+  // de/ate em branco = sem limite daquele lado (alguns relatórios deixam o
+  // período inteiro opcional) — strings vazias quebrariam a comparação
+  // direta de string (">="/"<=" com "") então usa limites bem largos
+  de = de || '0000-01-01';
+  ate = ate || '9999-12-31';
+  const movsPorAtendimento = new Map();
+  movimentacoesResumo.forEach(m=>{
+    if(!movsPorAtendimento.has(m.atendimentoId)) movsPorAtendimento.set(m.atendimentoId, []);
+    movsPorAtendimento.get(m.atendimentoId).push(m);
+  });
+  const resultado = [];
+  itensBase.forEach(r=>{
+    const movs = movsPorAtendimento.get(r.id);
+    if(!movs || !movs.length){
+      if(r.data && r.data>=de && r.data<=ate) resultado.push(r);
+      return;
+    }
+    const movsNoPeriodo = movs.filter(m=>m.dataInicial && m.dataInicial>=de && m.dataInicial<=ate);
+    if(!movsNoPeriodo.length) return;
+    const qtdPeriodo = movsNoPeriodo.reduce((s,m)=>s+(calcularHorasMovimentacao(m)||0), 0);
+    // horas_atendente2 é digitado à mão no formulário (não vem das
+    // movimentações, "recalcularQtdAtendimento" no backend nunca mexe
+    // nele) — não dá pra saber quanto disso caiu em CADA período, então
+    // divide proporcionalmente à mesma razão do total do atendimento.
+    // Total Atendente (totalAnanda) usa o qtd do período INTEIRO — igual o
+    // backend faz pro total do atendimento (qtd*vha, sem descontar
+    // horas_atendente2) — totalAnanda2 é um valor à parte, de cima
+    const qtdTotal = Number(r.qtd) || 0;
+    const ratioAtendente2 = qtdTotal > 0 ? (Number(r.horasAtendente2||0) / qtdTotal) : 0;
+    const horasAtendente2Periodo = qtdPeriodo * ratioAtendente2;
+    // um atendimento com movimentações em MAIS de 1 mês dentro do mesmo
+    // período (raro, mas possível em período de vários meses) não tem como
+    // virar 2 linhas diferentes aqui — pros gráficos que agrupam por mês
+    // (Dashboard Comparativo), usa o mês com mais horas como representante,
+    // em vez do mês de abertura (que podia nem estar dentro do período)
+    const horasPorMes = {};
+    movsNoPeriodo.forEach(m=>{ const mes = m.dataInicial.slice(0,7); horasPorMes[mes] = (horasPorMes[mes]||0) + (calcularHorasMovimentacao(m)||0); });
+    const mesRepresentante = Object.keys(horasPorMes).reduce((a,b)=>horasPorMes[b]>horasPorMes[a] ? b : a);
+    resultado.push({
+      ...r,
+      mes: mesRepresentante,
+      qtd: qtdPeriodo,
+      horasAtendente2: horasAtendente2Periodo,
+      totalReal: r.totalReal==='' ? '' : qtdPeriodo*(Number(r.vhr)||0),
+      totalAnanda: r.totalAnanda==='' ? '' : qtdPeriodo*(Number(r.vha)||0),
+      totalAnanda2: r.totalAnanda2==='' ? '' : horasAtendente2Periodo*(Number(r.vha2)||0),
+    });
+  });
+  return resultado;
+}
+// mantém movimentacoesResumo (base dos relatórios financeiros por período)
+// em dia depois de criar/editar uma movimentação, sem precisar recarregar
+// tudo — remove a entrada antiga (se tinha) e só recoloca se o apontamento
+// de horas ficou completo (4 campos preenchidos; "é resposta" ou campos
+// incompletos = sem apontamento, igual o backend já trata)
+function patchMovimentacoesResumoLocal(atendimentoId, movimentacaoId, camposTempo){
+  movimentacoesResumo = movimentacoesResumo.filter(m=>m.id!==movimentacaoId);
+  if(camposTempo && camposTempo.dataInicial && camposTempo.horaInicial && camposTempo.dataFinal && camposTempo.horaFinal){
+    movimentacoesResumo.push({
+      id: movimentacaoId, atendimentoId,
+      dataInicial: camposTempo.dataInicial, horaInicial: camposTempo.horaInicial,
+      dataFinal: camposTempo.dataFinal, horaFinal: camposTempo.horaFinal,
+      intervaloMin: camposTempo.intervaloMin || 0,
+    });
+  }
+}
 
 function renderResumo(){
   popularMeses();
@@ -2857,7 +2946,8 @@ function renderResumo(){
   const conta = contaAtual();
   const isAdmin = ehAdminEfetivo(conta);
   const isAtendente = conta && conta.perfil === 'ATENDENTE';
-  let itens = atendimentos.filter(r=>r.mes===mes);
+  const limitesMes = limitesDoMes(mes);
+  let itens = limitesMes.de ? atendimentosNoPeriodoPorMovimentacao(atendimentos, limitesMes.de, limitesMes.ate) : atendimentos.filter(r=>r.mes===mes);
 
   // pessoa cujas horas/ganhos queremos isolar (conta os atendimentos em que
   // ela é atendente principal OU segundo atendente); null = visão geral,
@@ -3010,7 +3100,7 @@ function calcularItensDashboard(){
     document.getElementById('dash_de').value = de;
     document.getElementById('dash_ate').value = ate;
   }
-  let itens = atendimentos.filter(r=>r.data && r.data>=de && r.data<=ate);
+  let itens = atendimentosNoPeriodoPorMovimentacao(atendimentos, de, ate);
   // ADMIN e USUARIO já vêm pré-filtrados do backend; ATENDENTE recebe tudo
   // e precisa se restringir aos próprios atendimentos, igual ao Resumo
   if(conta && conta.perfil === 'ATENDENTE'){
@@ -4058,8 +4148,7 @@ function calcularItensRelatorio(){
   if(relFiltroAtendente.size > 0) itens = itens.filter(r=>relFiltroAtendente.has(r.atendente));
   const de = document.getElementById('rel_de').value;
   const ate = document.getElementById('rel_ate').value;
-  if(de) itens = itens.filter(r=>String(r.data) >= de);
-  if(ate) itens = itens.filter(r=>String(r.data) <= ate);
+  if(de || ate) itens = atendimentosNoPeriodoPorMovimentacao(itens, de, ate);
   itens.sort((a,b)=> String(a.data).localeCompare(String(b.data)));
   return itens;
 }
@@ -7133,7 +7222,8 @@ async function exportarCsv(){
 
   // mesmos filtros aplicados na tela do Resumo — senão o CSV sai com tudo,
   // ignorando o que a pessoa filtrou antes de exportar
-  let itens = atendimentos.filter(r=>r.mes===mes);
+  const limitesMesCsv = limitesDoMes(mes);
+  let itens = limitesMesCsv.de ? atendimentosNoPeriodoPorMovimentacao(atendimentos, limitesMesCsv.de, limitesMesCsv.ate) : atendimentos.filter(r=>r.mes===mes);
   if(isAdmin){
     if(filtroResumoAtendente !== 'TODOS') itens = itens.filter(r=>r.atendente === filtroResumoAtendente || r.atendente2 === filtroResumoAtendente);
   }else if(isAtendente){
@@ -12635,8 +12725,7 @@ function itensCuboFiltrados(){
   let itens = atendimentos.slice();
   const de = document.getElementById('cubo_periodo_de').value;
   const ate = document.getElementById('cubo_periodo_ate').value;
-  if(de) itens = itens.filter(r=>String(r.data) >= de);
-  if(ate) itens = itens.filter(r=>String(r.data) <= ate);
+  if(de || ate) itens = atendimentosNoPeriodoPorMovimentacao(itens, de, ate);
   return itens;
 }
 
@@ -20114,6 +20203,7 @@ async function excluirMovimentacaoUi(id, sufixo){
     const conta = contaAtual();
     const r = await api('removerMovimentacao', { contaId: conta.id, id });
     if(!r.ok){ toast(r.erro || 'Não foi possível excluir.'); return; }
+    movimentacoesResumo = movimentacoesResumo.filter(m=>m.id!==id);
     await carregarMovimentacoes(estado.atendimentoId, sufixo);
     atualizarPreview();
     toast('Movimentação excluída');
@@ -20197,6 +20287,10 @@ async function enviarMovimentacao(sufixo, finalizar){
       r = await api('criarMovimentacao', payload);
     }
     if(!r.ok){ toast(r.erro || 'Não foi possível salvar.'); return; }
+    // mantém movimentacoesResumo em dia sem precisar recarregar tudo — é o
+    // que os relatórios financeiros usam pra atribuir Qtd/Total Real ao
+    // período certo (ver atendimentosNoPeriodoPorMovimentacao)
+    patchMovimentacoesResumoLocal(estado.atendimentoId, editando ? estado.editandoId : r.id, camposTempo);
     if(finalizar){
       toast('Atendimento finalizado — aguardando validação do usuário');
       // o status virou "EM VALIDAÇÃO" e a Solução foi preenchida com o texto
