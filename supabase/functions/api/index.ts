@@ -676,6 +676,7 @@ async function acaoDados(req: any) {
   // desta função
   let atendimentos: any[] = [];
   let vinculos: any[] = [];
+  let movimentacoesResumo: any[] = [];
   if (comAtendimentos) {
     // mesmo escopo de visibilidade (empresa + USUARIO só vê o próprio
     // cliente/os próprios) aplicado em QUALQUER consulta na tabela
@@ -748,6 +749,24 @@ async function acaoDados(req: any) {
       });
     }
 
+    // resumo (só os campos de data/hora, sem texto/autor) das movimentações
+    // com apontamento de horas completo (Data/Hora Inicial e Final) de cada
+    // atendimento visível — usado no front pra atribuir Qtd/Total Real/Total
+    // Atendente ao PERÍODO de cada relatório financeiro pela data da
+    // movimentação (Data Inicial), em vez de pela data de abertura do
+    // atendimento inteiro (ver calcularValoresNoPeriodo no app.js)
+    if (idsVisiveis.size > 0) {
+      const { data: movsRaw } = await db.from('movimentacoes')
+        .select('id,atendimento_id,data_inicial,hora_inicial,data_final,hora_final,intervalo_min')
+        .in('atendimento_id', [...idsVisiveis])
+        .not('data_inicial', 'is', null).not('hora_inicial', 'is', null)
+        .not('data_final', 'is', null).not('hora_final', 'is', null);
+      movimentacoesResumo = (movsRaw || []).map((m: any) => ({
+        id: m.id, atendimentoId: m.atendimento_id, dataInicial: m.data_inicial, horaInicial: m.hora_inicial,
+        dataFinal: m.data_final, horaFinal: m.hora_final, intervaloMin: m.intervalo_min || 0,
+      }));
+    }
+
     atendimentos = (atendimentosRaw || []).map((a: any) => {
       const visto = vistoPorAtendimento[a.id];
       const naoLidas = !!a.ultima_movimentacao_em && (!visto || new Date(visto) < new Date(a.ultima_movimentacao_em));
@@ -804,7 +823,7 @@ async function acaoDados(req: any) {
     // omite as duas chaves (em vez de mandar [] vazio) quando
     // comAtendimentos=false — o front distingue "sem nenhum atendimento" de
     // "nem buscou", e preserva o que já tinha em memória nesse caso
-    ...(comAtendimentos ? { atendimentos, vinculos } : {}),
+    ...(comAtendimentos ? { atendimentos, vinculos, movimentacoesResumo } : {}),
     perfisAcesso,
     // gerenciar a lista de empresas (criar/editar/remover) é coisa de
     // ADMIN "de verdade" — um ATENDENTE administrador não gerencia isso,
